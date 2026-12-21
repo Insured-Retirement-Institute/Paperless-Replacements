@@ -1,15 +1,123 @@
 openapi: 3.1.0
 info:
   title: Paperless Replacements (RPL) API
-  version: 1.0.0
+  version: 1.1.0-draft.1
+  description: |
+    Paperless Replacement Processing (RPL) lets the carrier issuing a new contract send
+    replacement (1035 exchange / transfer) surrender instructions to the carrier that holds
+    the existing contract.
+
+    RPL messages pass through a **hub**: an intermediary that validates each message and
+    routes it between participating carriers, which it identifies by participant number.
+    The server URLs and examples in this document come from DTCC's Insurance Information 
+    Exchange (IIEX) hub.
+
+    ## Roles
+
+    - **sender** – the carrier issuing the new business (the replacing carrier). It submits
+      the RPL request message to the hub.
+    - **receiver** – the carrier that will surrender, in full or in part, the existing annuity
+      contract or life policy (the ceding or delivering carrier). It acknowledges receipt of the
+      request with a response message.
+
+    ## Message flow
+
+    1. The sender POSTs the RPL request to the hub (`/paperlessReplacement`).
+    2. The hub validates the request in real time. If it fails validation, the hub returns a
+       `400` to the sender listing the reasons, and the process ends.
+    3. If it passes, the hub delivers the request to the receiver's registered RPL URL
+       (see the `paperlessReplacementDelivery` webhook).
+    4. The receiver acknowledges, in real time, that the message was **received** (not that it
+       was processed).
+    5. The hub validates the receiver's response and returns it to the sender. If the hub
+       cannot deliver to the receiver, or the receiver's response fails validation, the hub
+       returns an error status to the sender and notifies the receiver.
+
+    RPL starts only after suitability approval is complete and the sender has determined the
+    application and replacement documentation to be in good order.
+
+    ## Validation rules
+
+    Rules that JSON Schema can express are enforced by this document. Rules that depend on
+    data outside the message (for example, RPL subscription status or today's date) are
+    enforced by the hub at runtime. Each schema that has rules lists them in an
+    `x-businessRules` extension (see Custom extensions below).
+
+    JSON objects are unordered; clients must not rely on property order.
+
+    ## Custom extensions
+
+    This document uses the following `x-` extensions. They are documentation only: JSON
+    Schema validators and most OpenAPI tools ignore them, so they never change which
+    messages are valid.
+
+    **`x-businessRules`** – on a schema, lists the business rules that apply to it:
+
+    ```yaml
+    x-businessRules:
+      - id: RPL-BR-033        # stable ID for citing the rule in tickets, tests and error messages
+        rule: modalPercentage is required when subTypeCode is 5, 6 or 7.   # plain English
+        enforcement: schema   # schema = enforced by this document's JSON Schema
+                              # runtime = can't be expressed in JSON Schema; checked by the hub
+        source: DD 3.4, TAR   # origin: RPL Data Dictionary row (DD) or its
+                              # Transfer Amount Rules tab (TAR)
+    ```
+
+    For `schema` rules, the enforcement itself is the schema's `if`/`then`,
+    `dependentRequired`, `pattern` or range keywords; the entry restates that logic in plain
+    English and traces it to its source. For `runtime` rules, the entry is the only place in
+    this document the rule is defined.
+
+    **`x-enumDescriptions`** – on a property with an `enum`, maps each code to its meaning:
+
+    ```yaml
+    enum: [UR, SD]
+    x-enumDescriptions:
+      UR: Upon Receipt   # code: meaning, from the RPL Data Dictionary code lists
+      SD: Specific Date (requires startDate)
+    ```
+
+    **`x-codeList`** – on a property, names the Data Dictionary code list its values come from
+    (for example `legalEntityTypeCodeList`).
+
+    **`x-apiproxyspec`** – at the end of this document; API gateway deployment settings used by
+    the DTCC implementation. Not part of the message contract.
+
+    ## Example implementation: DTCC
+
+    Operating details of the DTCC IIEX implementation, from the DTCC Paperless Replacement
+    Processing Implementation Guide.
+
+    - **Hours of operation:** Sunday 3 PM to Saturday 2 PM ET, including holidays. Senders
+      should confirm the receiver's system availability during these hours.
+    - **Limits:** maximum data throughput 2 MB/sec; quota 1,000,000 calls per minute; spike
+      arrest 1,000,000 simultaneous calls per minute; maximum payload size 2 MB.
+    - **Authentication:** access tokens come from DTCC's separate OAuth 2.0 token API, using
+      a login ID and password created by the firm's API Access Coordinator. Access tokens
+      are valid for 60 minutes; refresh tokens are also issued.
+    - **Entitlements:** the calling application's login ID needs the
+      *Policy: Insurance Information Exchange* entitlement and the
+      *IEX Paperless Replacement-API ONLY* role.
+    - **Receiver connectivity:** receivers may connect over SMART or the internet. Over SMART,
+      one-way SSL with a certificate from a certified authority, or 2-way SSL; over the
+      internet, 2-way SSL is required. Receivers may also register an optional Heartbeat URL
+      that DTCC calls to check connectivity.
+    - **Delivery failures:** DTCC emails the receiver's contacts on record.
+    - **Settlement:** money settlement for the surrendered contract is expected to go through
+      DTCC Settlement Processing for Insurance (STL).
 servers:
   - url: https://demo.api.dtcc.com/policy/v1
+    description: Demo
   - url: https://iiex.apipse.dtcc.com/policy/v1
+    description: PSE (test)
   - url: https://iiex.apipse.dtcc.net/policy/v1
+    description: PSE (test)
   - url: https://iiex.api.dtcc.com/policy/v1
+    description: Production
   - url: https://iiex.api.dtcc.net/policy/v1
+    description: Production
 security:
-  - basicAuth: []
+  - bearerAuth: []
 tags:
   - name: Paperless Replacement
 paths:
@@ -17,9 +125,15 @@ paths:
     post:
       tags:
         - Paperless Replacement
-      summary: An API for Paperless Replacement
+      summary: Submit a Paperless Replacement request
+      description: >-
+        Called by the sender (the carrier issuing the new business). The hub validates the
+        request, delivers it to the receiver (the ceding carrier), and returns the
+        receiver's acknowledgement.
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
       requestBody:
-        description: Request body to get Paperless Replacement information
+        description: The replacement request.
         content:
           application/json:
             schema:
@@ -82,7 +196,7 @@ paths:
                   tpaSignedDate: '2024-04-15'
       responses:
         '200':
-          description: success
+          description: The receiver acknowledged receipt of the request.
           content:
             application/json:
               schema:
@@ -129,11 +243,61 @@ paths:
         '503':
           description: ServiceUnavailable
           $ref: '#/components/responses/ErrorServiceUnavailable'
+webhooks:
+  paperlessReplacementDelivery:
+    post:
+      tags:
+        - Paperless Replacement
+      summary: Delivery of a Paperless Replacement request to the receiver
+      description: |
+        The hub POSTs a validated RPL request to the receiver's (ceding carrier's) registered
+        RPL URL. The receiver must respond in real time to acknowledge that the message was
+        received (not processed). The hub validates the response before returning it to the
+        sender.
+
+        Transport security for this call (one-way or mutual TLS) is set by the hub
+        implementation.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/XRequestID'
+      requestBody:
+        description: The replacement request, as submitted by the sender and validated by the hub.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/replacements'
+      responses:
+        '200':
+          description: Acknowledgement that the message was received.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/replacementsResponse'
+        '400':
+          description: >-
+            Negative acknowledgement: the receiver could not read the message (for example, a
+            hub/carrier schema mismatch).
 components:
   securitySchemes:
-    basicAuth:
+    bearerAuth:
       type: http
-      scheme: basic
+      scheme: bearer
+      description: >-
+        OAuth 2.0 access token issued by the hub's token service. How the client obtains
+        credentials, and how long tokens last, are set by the hub implementation (see the
+        DTCC example in the API description).
+  parameters:
+    XRequestID:
+      name: X-Request-ID
+      in: header
+      required: false
+      description: >-
+        Optional request identifier. When provided, it should match
+        `messageInformation.trackingNumber`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 65
   schemas:
     Error:
       type: object
@@ -141,30 +305,33 @@ components:
         code:
           description: Code
           type: integer
-        description: 
+        description:
           description: Description
           type: string
           examples:
             - Invalid Request
     replacements:
       type: object
+      description: An RPL replacement request.
       properties:
         messageInformation:
-          description: The Message Information Resource is designed to provide the header information about the message.
+          description: Header information about the message.
           $ref: '#/components/schemas/messageInformation'
         arrangement:
-          description: Collection of arrangements for this holding.
+          description: The transfer or exchange being requested.
           $ref: '#/components/schemas/arrangement'
         insurerList:
           type: array
-          description: This object identifies information about the agency or the individual within the agency that is producing this business (policy).
+          description: >-
+            The two carriers in this transaction: one with roleCode `sender` and one with
+            roleCode `receiver`.
           items:
             $ref: '#/components/schemas/insurer'
           minItems: 2
           maxItems: 2
         signatureInfo:
           type: array
-          description: This object holds the properties of Digital Signatures.
+          description: Signature dates for this transaction.
           items:
             $ref: '#/components/schemas/signatureInfo'
           minItems: 1
@@ -182,34 +349,47 @@ components:
           - signatureInfo
     messageInformation:
       type: object
-      description: The Message Information Resource is designed to provide all the information about a message.
+      description: Header information about the message.
       properties:
         businessPurposeTypeCode:
           type: string
           enum:
             - '288'
-          description: A code indicating the business event being submitted in this message.
+          x-enumDescriptions:
+            '288': Replacement Submission
+          description: >-
+            A code indicating the business event being submitted in this message. Any value
+            other than 288 is rejected.
         effectiveDate:
           format: date
           type: string
-          description: The date on which this transaction takes effect.
+          description: The date this transaction was submitted to the hub (CCYY-MM-DD).
         sender:
           type: string
-          description: this is to identify the sender of this particular transaction.
+          description: >-
+            8-digit participant number, assigned by the hub, of the sender (submitter) of this
+            message: the carrier issuing the new business. Must not be all zeros. The participant must be
+            subscribed to RPL (enforced at runtime).
           minLength: 8
           maxLength: 8
-          pattern: (^[0-9]{8}$)(?<!^0+$)
+          pattern: ^(?!0{8}$)[0-9]{8}$
         receiver:
           type: string
-          description: this is to identify the receiver of this particular transaction.
+          description: >-
+            8-digit participant number, assigned by the hub, of the receiver of this message:
+            the ceding (delivering) carrier. Must not be all zeros. The participant must be subscribed to
+            RPL (enforced at runtime).
           minLength: 8
           maxLength: 8
-          pattern: (^[0-9]{8}$)(?<!^0+$)
+          pattern: ^(?!0{8}$)[0-9]{8}$
         trackingNumber:
           type: string
-          description: This is an alphanumeric value used to identify a specific transaction.
+          description: >-
+            Alphanumeric value identifying this transaction (Transaction Reference Number).
+            If the X-Request-ID header is provided, it should match this value.
           minLength: 1
           maxLength: 65
+          pattern: '^[0-9A-Za-z*@#.,''_/~\-`?]{1,65}$'
       additionalProperties: false
       required:
         - businessPurposeTypeCode
@@ -217,20 +397,50 @@ components:
         - sender
         - receiver
         - trackingNumber
+      x-businessRules:
+        - id: RPL-BR-001
+          rule: businessPurposeTypeCode must be 288.
+          enforcement: schema
+          source: DD 1.1
+        - id: RPL-BR-002
+          rule: sender and receiver must each be subscribed to RPL; otherwise the request is rejected.
+          enforcement: runtime
+          source: DD 1.3, DD 1.4
+        - id: RPL-BR-003
+          rule: When the X-Request-ID header is provided, it should match trackingNumber.
+          enforcement: runtime
+          source: DD (HTTP header)
     arrangement:
       type: object
-      description: This object identifies information about the agency or the individual within the agency that is producing this business (policy).
+      description: >-
+        The transfer or exchange being requested: premium type, partial withdrawal type,
+        amounts, and surrender date instruction. Which amount fields are required depends on
+        typeCode and subTypeCode (see x-businessRules).
       properties:
         modalAmount:
           type: number
           format: double
-          description: Modal premium, means the premium paid on a contract based on a premium term that could be annual, semi-annual, quarterly, monthly, or weekly.
+          description: >-
+            Dollar amount of the transfer: the full transfer amount, or the partial transfer
+            amount. Required for every transfer type. Must be greater than 0. Maximum 14
+            digits before the decimal point and 2 after; always express 2 decimal places.
+          exclusiveMinimum: 0
+          maximum: 99999999999999.99
         modalPercentage:
           type: number
-          description: Modal premium, means the premium paid on a contract based on a premium term that could be annual, semi-annual, quarterly, monthly, or weekly
+          description: >-
+            Percentage of the transfer, as a decimal with 4 decimal places (100% = 1.0000,
+            95% = 0.9500, 30.55% = 0.3055). Required when subTypeCode is 5, 6 or 7; must be
+            omitted otherwise, including for full transfers. Must be greater than 0. Maximum
+            1 digit before the decimal point and 4 after.
+          exclusiveMinimum: 0
+          maximum: 9.9999
         subTypeCode:
           type: string
-          description: Sub-types of arrangements.
+          description: >-
+            Partial withdrawal type: further defines a partial exchange or transfer. Required
+            when typeCode is Q3; must be omitted when typeCode is Q2. Codes 5, 6 and 7 are
+            percentage-based and require modalPercentage; all other codes are dollar-based.
           enum:
             - '4'
             - '5'
@@ -244,25 +454,58 @@ components:
             - '55'
             - '56'
             - '57'
+          x-enumDescriptions:
+            '4': Specified Amount Withdrawal
+            '5': Percent of Contract Withdrawal
+            '6': Percent of Contract Premium Withdrawal
+            '7': Percent of Fund(s) Withdrawal
+            '8': Rider-free Amount Withdrawal
+            '9': Surrender Free Amount Withdrawal / Penalty Free Withdrawal
+            '10': Interest Only Withdrawal
+            '11': Required Minimum Distribution (RMD) Withdrawal
+            '12': Substantially Equal Payments
+            '55': Interest Only, Surrender Free Amount Withdrawal
+            '56': Required Minimum Distribution - Calculated
+            '57': Required Minimum Distribution - Specified Amount
         typeCode:
           type: string
-          description: Types of arrangements.
+          description: 'Premium type: the type of exchange or transfer being requested.'
           enum:
             - 4I
             - Q2
             - Q3
             - Q4
             - QS
+          x-enumDescriptions:
+            4I: >-
+              Direct Rollover. An eligible rollover distribution transferred directly by the
+              plan to the owner's IRA (plan-to-plan transfer); the funds are never paid to the
+              owner.
+            Q2: Full 1035 Exchange. For partial 1035 exchanges use Q3.
+            Q3: Partial 1035 Exchange. For full 1035 exchanges use Q2.
+            Q4: >-
+              Qualified Transfer. A tax-free transfer of qualified funds directly from one
+              insurance company to another (for example, IRA money moved between annuities).
+            QS: >-
+              Non-qualified Transfer of Assets. Liquidation of non-qualified funds (for example
+              a bank CD or mutual fund), or of an annuity to purchase a life policy, to fund an
+              annuity or life policy. Not for like-for-like replacements (annuity to annuity,
+              life to life) or life to annuity; use Q2 or Q3 for those.
         startDate:
           type: string
           format: date
-          description: Start date of current activity.
+          description: >-
+            Surrender date (CCYY-MM-DD). Required when surrenderDateBasisCode is SD and must be
+            a future date; must be omitted otherwise.
         surrenderDateBasisCode:
           type: string
-          description: This will represent Surrender Date instruction.
+          description: Surrender date instruction.
           enum:
             - UR
             - SD
+          x-enumDescriptions:
+            UR: Upon Receipt
+            SD: Specific Date (requires startDate)
       additionalProperties: false
       required:
         - modalAmount
@@ -289,18 +532,87 @@ components:
             not:
               required:
                 - subTypeCode
+        - if:
+            properties:
+              subTypeCode:
+                enum:
+                  - '5'
+                  - '6'
+                  - '7'
+            required:
+              - subTypeCode
+          then:
+            required:
+              - modalPercentage
+          else:
+            not:
+              required:
+                - modalPercentage
+        - if:
+            properties:
+              surrenderDateBasisCode:
+                const: SD
+            required:
+              - surrenderDateBasisCode
+          then:
+            required:
+              - startDate
+          else:
+            not:
+              required:
+                - startDate
+      x-businessRules:
+        - id: RPL-BR-030
+          rule: modalAmount is required for every transfer type and must be greater than 0.
+          enforcement: schema
+          source: DD 3.1, TAR
+        - id: RPL-BR-031
+          rule: subTypeCode is required when typeCode is Q3 (Partial 1035 Exchange).
+          enforcement: schema
+          source: DD 3.3, TAR
+        - id: RPL-BR-032
+          rule: subTypeCode must be omitted when typeCode is Q2 (Full 1035 Exchange).
+          enforcement: schema
+          source: TAR
+        - id: RPL-BR-033
+          rule: modalPercentage is required when subTypeCode is 5, 6 or 7 (percentage-based partial transfers).
+          enforcement: schema
+          source: DD 3.4, TAR
+        - id: RPL-BR-034
+          rule: modalPercentage must be omitted for full transfers and for dollar-based partial transfers (subTypeCode 4, 8, 9, 10, 11, 12, 55, 56, 57).
+          enforcement: schema
+          source: TAR
+        - id: RPL-BR-035
+          rule: modalPercentage, when present, must be greater than 0.
+          enforcement: schema
+          source: TAR
+        - id: RPL-BR-036
+          rule: startDate is required when surrenderDateBasisCode is SD, and must be omitted when surrenderDateBasisCode is any other code or is not provided.
+          enforcement: schema
+          source: DD 3.6
+        - id: RPL-BR-037
+          rule: startDate must be a future date.
+          enforcement: runtime
+          source: DD 3.6
     insurer:
       type: object
-      description: This object identifies information about the agency or the individual within the agency that is producing this business (policy).
+      description: >-
+        One of the two carriers in this transaction, identified by roleCode, with its
+        contract details.
       properties:
         roleCode:
           type: string
-          description: This is an enumeration for potential answers to above question. Could be Yes/No or more extensive list depending on question.
+          description: The carrier's role in this transaction.
           enum:
             - sender
             - receiver
+          x-enumDescriptions:
+            sender: Sending carrier – the carrier issuing the new business, which sends the request message.
+            receiver: Receiving carrier – the ceding carrier, which receives the request message.
         policy:
-          description: This object defines the details of a policy.
+          description: >-
+            The carrier's contract. For the sender this is the new contract; for the receiver
+            it is the contract being replaced.
           $ref: '#/components/schemas/policy'
           required:
             - policyNumber
@@ -310,43 +622,49 @@ components:
         - policy
       allOf:
         - $ref: '#/components/schemas/nameBase'
+        - if:
+            properties:
+              roleCode:
+                const: receiver
+            required:
+              - roleCode
+          then:
+            properties:
+              policy:
+                required:
+                  - partyList
       propertyNames:
         enum:
           - fullName
           - roleCode
           - policy
+      x-businessRules:
+        - id: RPL-BR-010
+          rule: policy.partyList is required when roleCode is receiver.
+          enforcement: schema
+          source: DD 2.3.3
     policy:
       type: object
-      description: This object defines the details of a policy.
+      description: The details of a contract.
       properties:
         policyNumber:
           type: string
-          description: The unique number assigned to the policy, or submission, being referenced.
+          description: The contract number.
           minLength: 1
           maxLength: 30
-          pattern: (^[0-9A-Za-z*@#\s.,'_/~%$!();:&amp;&quot;+&#x00ae;`\-\\?"=]{1,30}$)
+          pattern: '^[0-9A-Za-z*@#\s.,''_/~%$!();:&"+®`\-\\?=]{1,30}$'
         product:
-          description: This object will contain all policy product details.
+          description: The contract's product details.
           $ref: '#/components/schemas/product'
           required:
             - qualifiedPlanTypeCode
             - typeCode
         partyList:
           type: array
-          description: This is the high level party object that other party/roles will inherit.
+          description: >-
+            The parties on the contract. Required on the receiver's contract.
           items:
-            allOf:
-              - $ref: '#/components/schemas/party'
-                if:
-                  properties:
-                    roleCode:
-                      not:
-                        enum:
-                          - PS
-                          - CE
-                then:
-                  required:
-                    - partyIdentity
+            $ref: '#/components/schemas/party'
           minItems: 2
           maxItems: 20
       propertyNames:
@@ -356,35 +674,44 @@ components:
           - partyList
     nameBase:
       type: object
-      description: This object will contain information regarding supplemental(other) names for a party
+      description: Name properties shared by carriers, parties and signers.
       properties:
         fullName:
           type: string
-          description: This is the full name of the party
+          description: >-
+            Full name. For an insurer, the participant name registered with the hub. For a party, the name of a
+            non-person owner (for example a custodian or trust). For a signature, the name of
+            the employer (entity name).
           minLength: 1
           maxLength: 180
+          pattern: '^[0-9A-Za-z*@#\s.,''_/~%$!();:&"+®`\-\\?=]{1,180}$'
         givenName:
           type: string
-          description: A portion of an individuals name, also known as First Name.
+          description: First name of a person.
           minLength: 1
           maxLength: 105
+          pattern: '^[0-9A-Za-z*@#\s.,''_/~%$!();:&"+®`\-\\?=]{1,105}$'
         otherGivenName:
           type: string
-          description: This indicates a persons professional designation/title. For example, C.P.A., P.H.D. President, etc.
+          description: Middle name or middle initial of a person.
           minLength: 1
           maxLength: 105
+          pattern: '^[0-9A-Za-z*@#\s.,''_/~%$!();:&"+®`\-\\?=]{1,105}$'
         surname:
           type: string
-          description: A portion of an individuals name, also known as Last Name or Family Name.
+          description: Last name (family name) of a person.
           minLength: 1
           maxLength: 105
+          pattern: '^[0-9A-Za-z*@#\s.,''_/~%$!();:&"+®`\-\\?=]{1,105}$'
     product:
       type: object
-      description: This object will contain all policy product details.
+      description: Product details for a contract.
       properties:
         qualifiedPlanTypeCode:
           type: string
-          description: Describes the applicable provision of tax law or regulatory compliance.
+          description: >-
+            IRS tax qualification of the contract: the applicable provision of tax law or
+            regulatory compliance.
           enum:
             - '41'
             - '36'
@@ -424,25 +751,71 @@ components:
             - '4000'
             - '4002'
             - '4005'
+          x-enumDescriptions:
+            '41': Texas ORP – Optional Retirement Program
+            '36': Target Benefit Plan
+            '56': Tax-Sheltered Annuity (403b) Transfers Only
+            '80': Roth 457
+            '1030': 401k
+            '1040': Solo 401K
+            '1075': 501c9 / Health Reimbursement
+            '1080': 457 Deferred Compensation
+            '1090': HR10/Keogh
+            '1314': Inherited IRA
+            '1315': Non Qualified Stretch Plan
+            '1316': Inherited Roth IRA
+            '2000': IRA
+            '2005': IRA Rollover
+            '2010': Non-qualified
+            '2040': Pension Plan
+            '2050': SAR/SEP
+            '2060': SEP-IRA
+            '2070': IRA Spousal
+            '2075': IRA Transfer
+            '2090': Cash Balance Plan-Defined Contributions
+            '3000': Cash Balance Plan-Defined Benefit
+            '3010': Solo Defined Benefit
+            '3045': Tax-Sheltered Annuity (403b)
+            '3050': 401g (formerly 403g)
+            '3055': 412i Plan
+            '3210': Simple IRA
+            '3215': Roth IRA
+            '3216': Roth 401K
+            '3217': Roth Tax-Sheltered Annuity (403b)
+            '3220': Educational IRA
+            '3230': Profit Sharing Plan
+            '3235': Money Purchase Plan
+            '3300': Welfare Benefit Plan (419 Plan)
+            '3400': 7702b / Long Term Care
+            '4000': No U.S. Taxation (used for Offshore Products)
+            '4002': 401a
+            '4005': Inherited Tax-Sheltered Annuity (403b)
         typeCode:
           type: string
-          description: This identifies the type of product being provided.
+          description: The type of product.
           enum:
             - '1'
             - '2'
             - '3'
             - '4'
             - '99'
+          x-enumDescriptions:
+            '1': Annuity
+            '2': Life
+            '3': Certificate of Deposit (CD)
+            '4': Mutual Fund (MF)
+            '99': Other
       propertyNames:
         enum:
           - qualifiedPlanTypeCode
           - typeCode
     party:
       type: object
-      description: This is the high level party object that other party/roles will inherit.
+      description: A party on the contract (owner, annuitant, plan sponsor, and so on).
       allOf:
         - $ref: '#/components/schemas/partyRole'
-          if:
+        - $ref: '#/components/schemas/nameBase'
+        - if:
             properties:
               roleCode:
                 not:
@@ -451,13 +824,14 @@ components:
                     - CE
                     - '69'
           then:
+            required:
+              - partyIdentity
             properties:
               partyIdentity:
                 required:
                   - typeCode
                   - typeId
-        - $ref: '#/components/schemas/nameBase'
-          if:
+        - if:
             properties:
               legalEntityTypeCode:
                 enum:
@@ -467,8 +841,7 @@ components:
           then:
             required:
               - fullName
-        - $ref: '#/components/schemas/nameBase'
-          if:
+        - if:
             properties:
               legalEntityTypeCode:
                 enum:
@@ -482,13 +855,15 @@ components:
       properties:
         legalEntityTypeCode:
           type: string
-          description: A code identifying the legal designation of this company, person, or organization.
+          description: Whether the party is a person or a non-person.
           x-codeList: legalEntityTypeCodeList
           enum:
             - Organization
             - Individual
+          x-enumDescriptions:
+            Organization: Non-Natural (non-person)
+            Individual: Natural (person)
         partyIdentity:
-          type: object
           $ref: '#/components/schemas/partyIdentity'
       required:
         - roleCode
@@ -502,29 +877,47 @@ components:
           - fullName
           - partyIdentity
           - roleCode
+      x-businessRules:
+        - id: RPL-BR-020
+          rule: givenName and surname are required when legalEntityTypeCode is Individual.
+          enforcement: schema
+          source: DD 2.3.3.4, DD 2.3.3.6
+        - id: RPL-BR-021
+          rule: fullName is required when legalEntityTypeCode is Organization.
+          enforcement: schema
+          source: DD 2.3.3.3
+        - id: RPL-BR-022
+          rule: partyIdentity, with typeCode and typeId, is required for every roleCode except PS (Plan Sponsor), CE (Plan TPA) and 69 (Trustee).
+          enforcement: schema
+          source: DD 2.3.3.7.1, DD 2.3.3.7.2
     partyIdentity:
       type: object
-      description: This object identifies the party Identity like SSN/CRD/DTCC Member Code.
+      description: The party's government ID.
       properties:
         typeCode:
           type: string
-          description: A code identifying individual type of  unique identification.For example, in the USA - SSN or FEIN.
+          description: The type of government ID.
           enum:
             - '34'
             - A3
             - FI
+          x-enumDescriptions:
+            '34': Social Security Number
+            A3: Non-Resident Alien Number
+            FI: Federal Taxpayer Identification Number
         typeId:
           type: string
-          description: This is the unique Identifier for the party.
+          description: The last 4 characters of the government ID.
           minLength: 4
           maxLength: 4
+          pattern: ^[0-9A-Za-z]{4}$
     partyRole:
       type: object
-      description: This is the high level party role object used when having a generic party type.
+      description: The role a party plays on the contract.
       properties:
         roleCode:
           type: string
-          description: This represents the role being played by a role player.
+          description: The role played by the party.
           enum:
             - HA
             - OK
@@ -536,15 +929,26 @@ components:
             - CE
             - PA
             - '69'
+          x-enumDescriptions:
+            HA: Owner
+            OK: Owner / Owner Annuitant
+            JV: Joint Owner
+            G2: Annuitant/Insured
+            HC: Joint Annuitant/Joint Insured
+            HD: Contingent Annuitant
+            PS: Plan Sponsor (used for employer)
+            CE: Plan Third Party Administrator (Correspondence Entity)
+            PA: Power of Attorney
+            '69': Trustee
     signatureInfo:
       type: object
-      description: This object holds the properties of Digital Signatures.
+      description: A signature date for this transaction.
       allOf:
         - $ref: '#/components/schemas/nameBase'
       properties:
         roleCode:
           type: string
-          description: This holds the details about digital signatures.
+          description: The role of the person or entity that signed.
           enum:
             - '07'
             - '08'
@@ -552,22 +956,43 @@ components:
             - '12'
             - '14'
             - '15'
+          x-enumDescriptions:
+            '07': Owner Signed Date – when the natural owner electronically signed the application and any supporting documentation.
+            '08': Joint Owner Signed Date – when the joint owner electronically signed the application and any supporting documentation.
+            '09': Annuitant Signed Date – when the annuitant electronically signed the application and any supporting documentation.
+            '12': Trustee Signed Date – when the trustee or representative of the non-natural owner electronically signed the application and any supporting documentation.
+            '14': Beneficiary Signed Date – when the beneficiary electronically signed the application and any supporting documentation.
+            '15': Spouse Signed Date – when the spouse electronically signed the application and any supporting documentation.
         signedDate:
           type: string
           format: date
-          description: Date of submission.
+          description: The date the document was signed by the role indicated (CCYY-MM-DD). Required when roleCode is provided.
         tpaSignedDate:
           type: string
           format: date
-          description: This identifies the date the jobTitle (person or entity name) signed this transfer request.
+          description: >-
+            The date the person or entity identified by jobTitle signed this transfer request
+            (CCYY-MM-DD). Required when jobTitle is provided; must be omitted otherwise.
         jobTitle:
           type: string
-          description: This holds the details about job tiltle.
+          description: The job title of the person who signed on behalf of an entity.
           enum:
             - '14'
             - '21'
             - '22'
             - '23'
+          x-enumDescriptions:
+            '14': Corporate Officer
+            '21': Operations Manager
+            '22': Director
+            '23': Plan Administrator (TPA)
+      dependentRequired:
+        roleCode:
+          - signedDate
+        jobTitle:
+          - tpaSignedDate
+        tpaSignedDate:
+          - jobTitle
       propertyNames:
         enum:
           - fullName
@@ -575,14 +1000,24 @@ components:
           - tpaSignedDate
           - jobTitle
           - roleCode
+      x-businessRules:
+        - id: RPL-BR-040
+          rule: signedDate is required when roleCode is provided.
+          enforcement: schema
+          source: DD 4.2
+        - id: RPL-BR-041
+          rule: tpaSignedDate is required when jobTitle is provided, and must be omitted when jobTitle is not provided.
+          enforcement: schema
+          source: DD 4.5
     replacementsResponse:
       type: object
+      description: The receiver's acknowledgement of an RPL request.
       properties:
         messageInformation:
-          description: The Message Information Resource is designed to provide the header information about the message.
+          description: Header information about the message.
           $ref: '#/components/schemas/messageInformationForResponse'
         messageStatus:
-          description: The Message Information Resource is designed to provide the header information about the message.
+          description: The status of the request.
           $ref: '#/components/schemas/messageStatus'
       additionalProperties: true
       required:
@@ -590,34 +1025,47 @@ components:
         - messageStatus
     messageInformationForResponse:
       type: object
-      description: The Message Information Resource is designed to provide all the information about a message.
+      description: Header information about the response message.
       properties:
         businessPurposeTypeCode:
           type: string
           enum:
             - '288'
-          description: A code indicating the business event being submitted in this message.
+          x-enumDescriptions:
+            '288': Replacement Submission
+          description: >-
+            A code indicating the business event being submitted in this message. Any value
+            other than 288 is rejected.
         effectiveDate:
           format: date
           type: string
-          description: The date on which this transaction takes effect.
+          description: The date this transaction was submitted (CCYY-MM-DD).
         receiver:
           type: string
-          description: this is to identify the receiver of this particular transaction.
+          description: >-
+            8-digit participant number, assigned by the hub, of the receiver of the original
+            request message: the ceding (delivering) carrier. Must not be all zeros. The participant must be
+            subscribed to RPL (enforced at runtime).
           minLength: 8
           maxLength: 8
-          pattern: (^[0-9]{8}$)(?<!^0+$)
+          pattern: ^(?!0{8}$)[0-9]{8}$
         sender:
           type: string
-          description: this is to identify the sender of this particular transaction.
+          description: >-
+            8-digit participant number, assigned by the hub, of the sender of the original
+            request message: the carrier issuing the new business. Must not be all zeros. The participant must be
+            subscribed to RPL (enforced at runtime).
           minLength: 8
           maxLength: 8
-          pattern: (^[0-9]{8}$)(?<!^0+$)
+          pattern: ^(?!0{8}$)[0-9]{8}$
         trackingNumber:
           type: string
-          description: This is an alphanumeric value used to identify a specific transaction.
+          description: >-
+            Alphanumeric value identifying this transaction (Transaction Reference Number).
+            Echoes the trackingNumber received in the request message.
           minLength: 1
           maxLength: 65
+          pattern: '^[0-9A-Za-z*@#.,''_/~\-`?]{1,65}$'
       additionalProperties: false
       required:
         - businessPurposeTypeCode
@@ -625,23 +1073,47 @@ components:
         - sender
         - receiver
         - trackingNumber
+      x-businessRules:
+        - id: RPL-BR-050
+          rule: trackingNumber must echo the trackingNumber received in the request message.
+          enforcement: runtime
+          source: DD (response) 1.5
+        - id: RPL-BR-051
+          rule: sender and receiver must each be subscribed to RPL; otherwise the response is rejected.
+          enforcement: runtime
+          source: DD (response) 1.3, 1.4
     messageStatus:
       type: object
-      description: This object is used in a response message to provide the complete status from the result of processing the matching request
+      description: The status resulting from processing the matching request.
       properties:
         statusCode:
           type: string
-          description: A code  for response messages indicating the status or result following receipt of the request message.
+          description: A code indicating the status of the request.
           minLength: 3
           maxLength: 4
           enum:
             - '200'
+          x-enumDescriptions:
+            '200': Acknowledgement from the ceding carrier – the message was received successfully.
       additionalProperties: false
       required:
         - statusCode
   responses:
     ErrorBadRequest:
-      description: The server cannot or will not process the request due to an apparent client error (e.g., malformed request syntax, size too large, invalid request message framing, or deceptive request routing)
+      description: |
+        Schema or business rule validation by the hub failed, or the ceding carrier returned a
+        negative acknowledgement (the message was not readable, for example because of a
+        hub/carrier schema mismatch).
+
+        The RPL Data Dictionary identifies these error keys:
+        - `4001` – Request schema validation
+        - `4002` – Request business validation
+        - `4003` – Response (schema and business) validation
+
+        **Open issue:** the Data Dictionary documents this error body as
+        `{"error": {"code": 400, "description": "BadRequest400ExceptionList", "errorList": [{"errorMessage": "...", "errorKey": "..."}]}}`,
+        which differs from the schema below. The schema is unchanged in this draft until the
+        working group confirms which format hub implementations return.
       content:
         application/json:
           schema:
@@ -665,7 +1137,7 @@ components:
             items:
               $ref: '#/components/schemas/Error'
     ErrorPayloadTooLarge:
-      description: The given request is larger than allowed
+      description: The given request is larger than allowed (maximum payload size is 2 MB)
       content:
         application/json:
           schema:
@@ -705,7 +1177,13 @@ components:
             items:
               $ref: '#/components/schemas/Error'
     ErrorInternalServerError:
-      description: An unexpected condition was encountered; please contact DTCC client support
+      description: |
+        An unexpected condition was encountered; please contact the hub operator's client
+        support.
+
+        The RPL Data Dictionary also uses 500 for communication failures between the hub and
+        the ceding carrier, with the descriptions "Carrier Communication Failed" and
+        "Carrier Communication Timeout".
       content:
         application/json:
           schema:
